@@ -415,6 +415,12 @@ type nodePair struct {
 
 func newTree(prof *profile.Profile, o *Options) (g *Graph) {
 	parentNodeMap := make(map[*Node]NodeMap, len(prof.Sample))
+	// Nodes in the order samples first reach them. Nodes for the same location
+	// under different parents share their NodeInfo, so sorting cannot order
+	// them; collecting them here instead of iterating parentNodeMap keeps the
+	// output deterministic.
+	nodes := make(Nodes, 0, len(prof.Location))
+	added := make(NodePtrSet)
 	for _, sample := range prof.Sample {
 		var w, dw int64
 		w = o.SampleValue(sample.Value)
@@ -443,6 +449,10 @@ func newTree(prof *profile.Profile, o *Options) (g *Graph) {
 				if n == nil {
 					continue
 				}
+				if !added[n] {
+					added[n] = true
+					nodes = append(nodes, n)
+				}
 				n.addSample(dw, w, labels, sample.NumLabel, sample.NumUnit, o.FormatTag, false)
 				if parent != nil {
 					parent.AddToEdgeDiv(n, dw, w, false, lidx != len(lines)-1)
@@ -455,10 +465,6 @@ func newTree(prof *profile.Profile, o *Options) (g *Graph) {
 		}
 	}
 
-	nodes := make(Nodes, 0, len(prof.Location))
-	for _, nm := range parentNodeMap {
-		nodes = append(nodes, nm.nodes()...)
-	}
 	return selectNodesForGraph(nodes, o.DropNegative)
 }
 
@@ -1060,7 +1066,8 @@ func (ns Nodes) Sort(o NodeOrder) error {
 }
 
 // compareNodes compares two nodes to provide a deterministic ordering
-// between them. Two nodes cannot have the same Node.Info value.
+// between them. Two nodes cannot have the same Node.Info value, except in a
+// call tree, where the same location can appear under different parents.
 func compareNodes(l, r *Node) bool {
 	return fmt.Sprint(l.Info) < fmt.Sprint(r.Info)
 }

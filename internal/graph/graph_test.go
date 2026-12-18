@@ -15,6 +15,7 @@
 package graph
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -543,5 +544,99 @@ func TestShortenFunctionName(t *testing.T) {
 		if got, want := name, tc.want; got != want {
 			t.Errorf("ShortenFunctionName(%q) = %q, want %q", tc.name, got, want)
 		}
+	}
+}
+
+// TestCallTreeOrderIsDeterministic checks that a call tree and its DOT
+// rendering come out the same on every run. In a call tree the same function
+// can appear under several parents; such nodes share their NodeInfo and such
+// edges share their names, so sorting cannot tell them apart and their order
+// has to come from the order in which the tree builder returns them.
+func TestCallTreeOrderIsDeterministic(t *testing.T) {
+	var fns []*profile.Function
+	var locs []*profile.Location
+	for i, name := range []string{"main", "a", "b", "c", "d", "x", "leaf"} {
+		f := &profile.Function{ID: uint64(i + 1), Name: name}
+		fns = append(fns, f)
+		locs = append(locs, &profile.Location{ID: uint64(i + 1), Line: []profile.Line{{Function: f}}})
+	}
+	main, x, leaf := locs[0], locs[5], locs[6]
+	prof := &profile.Profile{
+		SampleType: []*profile.ValueType{{Type: "samples", Unit: "count"}},
+		Function:   fns,
+		Location:   locs,
+	}
+	// main -> {a,b,c,d} -> x -> leaf, all with the same weight.
+	for _, mid := range locs[1:5] {
+		prof.Sample = append(prof.Sample, &profile.Sample{
+			Location: []*profile.Location{leaf, x, mid, main},
+			Value:    []int64{1},
+		})
+	}
+
+	render := func() (nodes, dot string) {
+		g := New(prof, &Options{
+			SampleValue: func(v []int64) int64 { return v[0] },
+			CallTree:    true,
+		})
+		g.Nodes.Sort(FlatNameOrder)
+		var path []string
+		for _, n := range g.Nodes {
+			p := n.Info.Name
+			for m := n; len(m.In) > 0; {
+				for parent := range m.In {
+					m = parent
+				}
+				p = m.Info.Name + ">" + p
+			}
+			path = append(path, p)
+		}
+		var buf bytes.Buffer
+		a, c := baseAttrsAndConfig()
+		ComposeDot(&buf, g, a, c)
+		return fmt.Sprint(path), buf.String()
+	}
+
+	wantNodes, wantDot := render()
+	for i := 0; i < 50; i++ {
+		gotNodes, gotDot := render()
+		if gotNodes != wantNodes {
+			t.Fatalf("call tree node order changed between runs:\n got %s\nwant %s", gotNodes, wantNodes)
+		}
+		if gotDot != wantDot {
+			t.Fatalf("call tree DOT output changed between runs:\n got %s\nwant %s", gotDot, wantDot)
+		}
+	}
+}
+
+// TestCallTreeKeepsFunctionNodeWithSamples checks that a call tree keeps a
+// node whose NodeInfo was first added as the whole-function node of another
+// line of the same function and only later reached by a sample of its own.
+func TestCallTreeKeepsFunctionNodeWithSamples(t *testing.T) {
+	mainFn := &profile.Function{ID: 1, Name: "main", Filename: "main.go"}
+	fooFn := &profile.Function{ID: 2, Name: "foo", Filename: "foo.go"}
+	mainLoc := &profile.Location{ID: 1, Line: []profile.Line{{Function: mainFn, Line: 3}}}
+	fooLine := &profile.Location{ID: 2, Line: []profile.Line{{Function: fooFn, Line: 10}}}
+	fooNoLine := &profile.Location{ID: 3, Line: []profile.Line{{Function: fooFn}}}
+	prof := &profile.Profile{
+		SampleType: []*profile.ValueType{{Type: "samples", Unit: "count"}},
+		Function:   []*profile.Function{mainFn, fooFn},
+		Location:   []*profile.Location{mainLoc, fooLine, fooNoLine},
+		Sample: []*profile.Sample{
+			{Location: []*profile.Location{fooLine, mainLoc}, Value: []int64{1}},
+			{Location: []*profile.Location{fooNoLine, mainLoc}, Value: []int64{2}},
+		},
+	}
+
+	g := New(prof, &Options{
+		SampleValue: func(v []int64) int64 { return v[0] },
+		CallTree:    true,
+	})
+	var flat int64
+	for _, n := range g.Nodes {
+		flat += n.Flat
+	}
+	if flat != 3 {
+		t.Errorf("got total flat %d in %d nodes, want 3", flat, len(g.Nodes))
 	}
 }
